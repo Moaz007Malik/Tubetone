@@ -41,6 +41,7 @@ export default function OrdersPage() {
         emailSent?: boolean;
         emailSkipped?: boolean;
         emailError?: string | null;
+        emailProvider?: string | null;
         alreadyPaid?: boolean;
       }>("/v1/admin/orders", {
         method: "PATCH",
@@ -51,12 +52,15 @@ export default function OrdersPage() {
       } else if (res.licenseKey) {
         await navigator.clipboard.writeText(res.licenseKey).catch(() => undefined);
         const mailPart = res.emailSent
-          ? "email sent"
+          ? `email sent via ${res.emailProvider || "provider"}`
           : res.emailSkipped
-            ? "email skipped (not configured)"
+            ? "email skipped (API has no RESEND_API_KEY/SMTP)"
             : res.emailError
               ? `email failed: ${res.emailError}`
               : "email status unknown";
+        if (!res.emailSent) {
+          setError(mailPart);
+        }
         const paidPart = action === "resend_email" ? "Resent" : res.alreadyPaid ? "Already paid" : "Paid";
         setMsg(`${paidPart} — key ${res.licenseKey} (${mailPart}). Key copied.`);
       } else {

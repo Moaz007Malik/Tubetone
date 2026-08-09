@@ -4,6 +4,8 @@ import { fulfillOrder, resendOrderLicenseEmail, audit } from "@/lib/licensing";
 import { readJson } from "@/lib/http";
 import { ensureDbReady, dbErrorHint, isDbConnectivityError } from "@/lib/ensure-db";
 
+export const maxDuration = 30;
+
 export async function OPTIONS(req: Request) {
   return options(req);
 }
@@ -58,6 +60,7 @@ export async function PATCH(req: Request) {
         emailSent: result.email.sent,
         emailSkipped: result.email.skipped || false,
         emailError: result.email.error || null,
+        emailProvider: result.email.provider || null,
         alreadyPaid: result.alreadyPaid || false,
       });
     }
@@ -69,6 +72,7 @@ export async function PATCH(req: Request) {
         emailSent: result.email.sent,
         emailSkipped: result.email.skipped || false,
         emailError: result.email.error || null,
+        emailProvider: result.email.provider || null,
       });
     }
     if (body.action === "reject") {
