@@ -42,7 +42,7 @@ export async function POST(req: Request) {
       maxDevices?: number;
     }>(req);
     if (!body.email) return json(req, { error: "email required" }, 400);
-    const license = await issueLicense({
+    const result = await issueLicense({
       email: body.email,
       name: body.name,
       plan: body.plan || "monthly",
@@ -50,7 +50,16 @@ export async function POST(req: Request) {
       maxDevices: body.maxDevices,
       adminId: admin.id,
     });
-    return json(req, { ok: true, license, licenseKey: license.key });
+    const { emailResult, ...license } = result as typeof result & {
+      emailResult?: { sent: boolean; error?: string; skipped?: boolean };
+    };
+    return json(req, {
+      ok: true,
+      license,
+      licenseKey: (license as { key: string }).key,
+      emailSent: emailResult?.sent ?? false,
+      emailError: emailResult?.error || null,
+    });
   } catch (e) {
     return json(req, { error: e instanceof Error ? e.message : "Failed" }, 400);
   }

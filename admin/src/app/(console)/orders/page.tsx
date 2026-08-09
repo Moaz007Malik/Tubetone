@@ -31,19 +31,37 @@ export default function OrdersPage() {
     load();
   }, [load]);
 
-  async function act(id: string, action: "pay" | "reject") {
+  async function act(id: string, action: "pay" | "reject" | "resend_email") {
     setMsg("");
     setError("");
     setBusy(id);
     try {
-      const res = await api<{ licenseKey?: string }>("/v1/admin/orders", {
+      const res = await api<{
+        licenseKey?: string;
+        emailSent?: boolean;
+        emailSkipped?: boolean;
+        emailError?: string | null;
+        alreadyPaid?: boolean;
+      }>("/v1/admin/orders", {
         method: "PATCH",
         body: JSON.stringify({ id, action }),
       });
-      if (res.licenseKey) {
-        setMsg(`Paid — license key: ${res.licenseKey}`);
+      if (action === "reject") {
+        setMsg("Order rejected");
+      } else if (res.licenseKey) {
         await navigator.clipboard.writeText(res.licenseKey).catch(() => undefined);
-      } else setMsg(`Order ${action}ed`);
+        const mailPart = res.emailSent
+          ? "email sent"
+          : res.emailSkipped
+            ? "email skipped (not configured)"
+            : res.emailError
+              ? `email failed: ${res.emailError}`
+              : "email status unknown";
+        const paidPart = action === "resend_email" ? "Resent" : res.alreadyPaid ? "Already paid" : "Paid";
+        setMsg(`${paidPart} — key ${res.licenseKey} (${mailPart}). Key copied.`);
+      } else {
+        setMsg(`Order ${action}ed`);
+      }
       load();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed");
@@ -118,6 +136,15 @@ export default function OrdersPage() {
                           Reject
                         </button>
                       </div>
+                    ) : o.status === "paid" && o.license?.key ? (
+                      <button
+                        type="button"
+                        className="btn btn-muted btn-sm"
+                        disabled={busy === o.id}
+                        onClick={() => act(o.id, "resend_email")}
+                      >
+                        Resend email
+                      </button>
                     ) : (
                       <span className="text-[var(--muted)]">—</span>
                     )}

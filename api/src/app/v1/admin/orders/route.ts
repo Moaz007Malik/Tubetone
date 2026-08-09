@@ -1,6 +1,6 @@
 import { json, options, requireAdmin } from "@/lib/admin";
 import { prisma } from "@/lib/db";
-import { fulfillOrder, audit } from "@/lib/licensing";
+import { fulfillOrder, resendOrderLicenseEmail, audit } from "@/lib/licensing";
 import { readJson } from "@/lib/http";
 import { ensureDbReady, dbErrorHint, isDbConnectivityError } from "@/lib/ensure-db";
 
@@ -33,7 +33,6 @@ export async function GET(req: Request) {
 
 function prismaErrorMessage(e: unknown): string {
   if (!(e instanceof Error)) return "Failed";
-  // PrismaClientKnownRequestError has code/meta
   const pe = e as Error & { code?: string; meta?: unknown };
   if (pe.code) {
     return `${pe.message}${pe.meta ? ` (${JSON.stringify(pe.meta)})` : ""}`;
@@ -51,12 +50,25 @@ export async function PATCH(req: Request) {
       return json(req, { error: "id and action required" }, 400);
     }
     if (body.action === "pay") {
-      const license = await fulfillOrder(body.id, admin.id);
+      const result = await fulfillOrder(body.id, admin.id);
       return json(req, {
         ok: true,
-        licenseKey: license?.key ?? null,
-        // Keep response small — avoid serializing deep graphs that can blow up
+        licenseKey: result.license.key,
         orderId: body.id,
+        emailSent: result.email.sent,
+        emailSkipped: result.email.skipped || false,
+        emailError: result.email.error || null,
+        alreadyPaid: result.alreadyPaid || false,
+      });
+    }
+    if (body.action === "resend_email") {
+      const result = await resendOrderLicenseEmail(body.id, admin.id);
+      return json(req, {
+        ok: true,
+        licenseKey: result.licenseKey,
+        emailSent: result.email.sent,
+        emailSkipped: result.email.skipped || false,
+        emailError: result.email.error || null,
       });
     }
     if (body.action === "reject") {

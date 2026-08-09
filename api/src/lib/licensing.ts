@@ -1,6 +1,6 @@
 import { randomBytes } from "crypto";
 import { prisma } from "./db";
-import { sendLicenseEmail } from "./mail";
+import { sendLicenseEmail, type MailResult } from "./mail";
 
 export function generateLicenseKey(): string {
   const raw = randomBytes(8).toString("hex").toUpperCase();
@@ -32,7 +32,6 @@ export function addMs(from: Date, ms: number): Date {
   if (!Number.isFinite(ends.getTime()) || ends > MAX_ENDS_AT) {
     return new Date(MAX_ENDS_AT);
   }
-  // Guard absurd years (e.g. free_days=9999999 → year 29406)
   if (ends.getUTCFullYear() > 9999) {
     return new Date(MAX_ENDS_AT);
   }
@@ -49,52 +48,90 @@ export async function audit(adminId: string | null, action: string, meta?: unkno
   });
 }
 
-/** Email must never block / fail license issuance (SMTP often hangs on serverless). */
-function queueLicenseEmail(opts: {
+/**
+ * Send license email and record result.
+ * MUST be awaited on Vercel — fire-and-forget is killed when the response returns.
+ */
+async function deliverLicenseEmail(opts: {
   adminId: string | null;
   to: string;
   licenseKey: string;
   plan: string;
   endsAt: Date;
-}) {
-  void (async () => {
+}): Promise<MailResult> {
+  try {
+    const mail = await sendLicenseEmail({
+      to: opts.to,
+      licenseKey: opts.licenseKey,
+      plan: opts.plan,
+      endsAt: opts.endsAt,
+    });
+    await audit(opts.adminId, "email.license", {
+      to: opts.to,
+      sent: mail.sent,
+      skipped: mail.skipped || false,
+      error: mail.error || null,
+    });
+    return mail;
+  } catch (e) {
+    console.error("[licensing] email failed", e);
+    const error = e instanceof Error ? e.message : "email failed";
     try {
-      const mail = await sendLicenseEmail({
-        to: opts.to,
-        licenseKey: opts.licenseKey,
-        plan: opts.plan,
-        endsAt: opts.endsAt,
-      });
       await audit(opts.adminId, "email.license", {
         to: opts.to,
-        sent: mail.sent,
-        skipped: mail.skipped || false,
-        error: mail.error || null,
+        sent: false,
+        error,
       });
-    } catch (e) {
-      console.error("[licensing] email queue failed", e);
-      try {
-        await audit(opts.adminId, "email.license", {
-          to: opts.to,
-          sent: false,
-          error: e instanceof Error ? e.message : "email failed",
-        });
-      } catch {
-        /* ignore */
-      }
+    } catch {
+      /* ignore */
     }
-  })();
+    return { sent: false, error };
+  }
 }
 
-export async function fulfillOrder(orderId: string, adminId: string | null) {
+export type FulfillResult = {
+  license: {
+    id: string;
+    key: string;
+    subscription: { endsAt: Date; plan: string; user: { email: string } };
+  };
+  email: MailResult;
+  alreadyPaid?: boolean;
+};
+
+export async function fulfillOrder(
+  orderId: string,
+  adminId: string | null
+): Promise<FulfillResult> {
   const order = await prisma.order.findUnique({ where: { id: orderId } });
   if (!order) throw new Error("Order not found");
 
   if (order.status === "paid" && order.licenseId) {
-    return prisma.license.findUnique({
+    const existing = await prisma.license.findUnique({
       where: { id: order.licenseId },
       include: { subscription: { include: { user: true } } },
     });
+    if (!existing) throw new Error("License missing for paid order");
+    const email = await deliverLicenseEmail({
+      adminId,
+      to: order.email.toLowerCase().trim(),
+      licenseKey: existing.key,
+      plan: order.plan,
+      endsAt: existing.subscription.endsAt,
+    });
+    return {
+      license: {
+        id: existing.id,
+        key: existing.key,
+        subscription: {
+          endsAt: existing.subscription.endsAt,
+          plan: existing.subscription.plan,
+          user: { email: existing.subscription.user.email },
+        },
+      },
+      email,
+      alreadyPaid: true,
+    };
   }
 
   if (order.status === "rejected") {
@@ -126,15 +163,14 @@ export async function fulfillOrder(orderId: string, adminId: string | null) {
     }
   }
 
-  const email = order.email.toLowerCase().trim();
+  const emailAddr = order.email.toLowerCase().trim();
   const now = new Date();
 
-  // Sequential writes (no interactive $transaction) — Neon pooler often rejects Prisma interactive txns
-  let user = await prisma.user.findUnique({ where: { email } });
+  let user = await prisma.user.findUnique({ where: { email: emailAddr } });
   if (!user) {
     user = await prisma.user.create({
       data: {
-        email,
+        email: emailAddr,
         name: order.name || null,
         updatedAt: now,
       },
@@ -184,15 +220,49 @@ export async function fulfillOrder(orderId: string, adminId: string | null) {
     userId: user.id,
   });
 
-  queueLicenseEmail({
+  const email = await deliverLicenseEmail({
     adminId,
-    to: email,
+    to: emailAddr,
     licenseKey: key,
     plan: order.plan,
     endsAt: license.subscription.endsAt,
   });
 
-  return license;
+  return {
+    license: {
+      id: license.id,
+      key: license.key,
+      subscription: {
+        endsAt: license.subscription.endsAt,
+        plan: license.subscription.plan,
+        user: { email: license.subscription.user.email },
+      },
+    },
+    email,
+  };
+}
+
+/** Re-send license email for a paid order (does not re-issue the key). */
+export async function resendOrderLicenseEmail(
+  orderId: string,
+  adminId: string | null
+): Promise<{ licenseKey: string; email: MailResult }> {
+  const order = await prisma.order.findUnique({
+    where: { id: orderId },
+    include: { license: { include: { subscription: true } } },
+  });
+  if (!order) throw new Error("Order not found");
+  if (order.status !== "paid" || !order.license) {
+    throw new Error("Order must be paid with a license to resend email");
+  }
+  const email = await deliverLicenseEmail({
+    adminId,
+    to: order.email.toLowerCase().trim(),
+    licenseKey: order.license.key,
+    plan: order.plan,
+    endsAt: order.license.subscription.endsAt,
+  });
+  return { licenseKey: order.license.key, email };
 }
 
 export async function issueLicense(opts: {
@@ -203,13 +273,13 @@ export async function issueLicense(opts: {
   maxDevices?: number;
   adminId?: string | null;
 }) {
-  const email = opts.email.toLowerCase().trim();
+  const emailAddr = opts.email.toLowerCase().trim();
   const now = new Date();
 
-  let user = await prisma.user.findUnique({ where: { email } });
+  let user = await prisma.user.findUnique({ where: { email: emailAddr } });
   if (!user) {
     user = await prisma.user.create({
-      data: { email, name: opts.name || null, updatedAt: now },
+      data: { email: emailAddr, name: opts.name || null, updatedAt: now },
     });
   }
 
@@ -240,19 +310,19 @@ export async function issueLicense(opts: {
 
   await audit(opts.adminId ?? null, "license.issue", {
     licenseKey: key,
-    email,
+    email: emailAddr,
     plan: opts.plan,
   });
 
-  queueLicenseEmail({
+  const mail = await deliverLicenseEmail({
     adminId: opts.adminId ?? null,
-    to: email,
+    to: emailAddr,
     licenseKey: key,
     plan: opts.plan,
     endsAt: license.subscription.endsAt,
   });
 
-  return license;
+  return Object.assign(license, { emailResult: mail });
 }
 
 export function subscriptionValid(sub: {

@@ -2,8 +2,45 @@ import nodemailer from "nodemailer";
 
 export type MailResult = { sent: boolean; skipped?: boolean; error?: string };
 
+function resendConfigured(): boolean {
+  return Boolean((process.env.RESEND_API_KEY || "").trim());
+}
+
 function smtpConfigured(): boolean {
   return Boolean(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS);
+}
+
+/** Resend requires a verified domain or onboarding@resend.dev — never a random Gmail. */
+function resendFrom(): string {
+  const raw = (
+    process.env.RESEND_FROM ||
+    process.env.SMTP_FROM ||
+    "YTMP <onboarding@resend.dev>"
+  ).trim();
+  // Gmail / unverified personal domains fail Resend "from" validation
+  const lower = raw.toLowerCase();
+  if (
+    lower.includes("@gmail.com") ||
+    lower.includes("@googlemail.com") ||
+    lower.includes("@yahoo.") ||
+    lower.includes("@outlook.") ||
+    lower.includes("@hotmail.")
+  ) {
+    console.warn(
+      "[mail] RESEND_FROM looks like a personal mailbox — using onboarding@resend.dev. Verify a domain in Resend to send as your brand."
+    );
+    return "YTMP <onboarding@resend.dev>";
+  }
+  return raw || "YTMP <onboarding@resend.dev>";
+}
+
+function smtpFrom(): string {
+  return (
+    process.env.SMTP_FROM ||
+    process.env.SUPPORT_EMAIL ||
+    process.env.SMTP_USER ||
+    "noreply@ytmp.app"
+  );
 }
 
 /** Public marketing site for email links (never localhost on production/Vercel). */
@@ -28,31 +65,74 @@ function transporter() {
       user: process.env.SMTP_USER,
       pass: process.env.SMTP_PASS,
     },
-    // Critical on Vercel: bad/slow SMTP must not hang the request forever
     connectionTimeout: 8_000,
     greetingTimeout: 8_000,
     socketTimeout: 12_000,
   });
 }
 
-export async function sendMail(opts: {
+async function sendWithResend(opts: {
   to: string;
   subject: string;
   text: string;
   html?: string;
 }): Promise<MailResult> {
-  if (!smtpConfigured()) {
-    console.warn("[mail] SMTP not configured — skipping email to", opts.to);
-    return { sent: false, skipped: true };
-  }
+  const key = (process.env.RESEND_API_KEY || "").trim();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12_000);
   try {
-    const from =
-      process.env.SMTP_FROM ||
-      process.env.SUPPORT_EMAIL ||
-      process.env.SMTP_USER ||
-      "noreply@ytmp.app";
+    const res = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${key}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        from: resendFrom(),
+        to: [opts.to],
+        subject: opts.subject,
+        text: opts.text,
+        html: opts.html || opts.text.replace(/\n/g, "<br/>"),
+      }),
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      const body = await res.text().catch(() => "");
+      let detail = body.slice(0, 500) || res.statusText;
+      try {
+        const j = JSON.parse(body) as { message?: string };
+        if (j.message) detail = j.message;
+      } catch {
+        /* keep raw */
+      }
+      const error = `Resend ${res.status}: ${detail}`;
+      console.error("[mail]", error);
+      return { sent: false, error };
+    }
+    return { sent: true };
+  } catch (e) {
+    const error =
+      e instanceof Error
+        ? e.name === "AbortError"
+          ? "Resend request timed out"
+          : e.message
+        : "Resend send failed";
+    console.error("[mail]", error);
+    return { sent: false, error };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function sendWithSmtp(opts: {
+  to: string;
+  subject: string;
+  text: string;
+  html?: string;
+}): Promise<MailResult> {
+  try {
     await transporter().sendMail({
-      from,
+      from: smtpFrom(),
       to: opts.to,
       subject: opts.subject,
       text: opts.text,
@@ -64,6 +144,30 @@ export async function sendMail(opts: {
     console.error("[mail]", error);
     return { sent: false, error };
   }
+}
+
+/**
+ * Prefer Resend (free HTTPS API) when RESEND_API_KEY is set.
+ * Falls back to SMTP (Gmail, etc.) for local/dev.
+ */
+export async function sendMail(opts: {
+  to: string;
+  subject: string;
+  text: string;
+  html?: string;
+}): Promise<MailResult> {
+  if (resendConfigured()) {
+    return sendWithResend(opts);
+  }
+  if (smtpConfigured()) {
+    return sendWithSmtp(opts);
+  }
+  console.warn("[mail] No RESEND_API_KEY or SMTP — skipping email to", opts.to);
+  return {
+    sent: false,
+    skipped: true,
+    error: "Email not configured (set RESEND_API_KEY on the API)",
+  };
 }
 
 export async function sendLicenseEmail(opts: {
