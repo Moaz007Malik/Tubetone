@@ -10,6 +10,7 @@ launcher/build/
 launcher/dist/
 launcher/*.spec
 !launcher/YTMP.spec
+!launcher/TubeTone.spec
 launcher/installer/ffmpeg_payload/bin/
 launcher/installer/ffmpeg_payload/_extract/
 launcher/installer/ffmpeg_payload/ffmpeg.zip
